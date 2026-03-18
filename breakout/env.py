@@ -124,5 +124,6 @@ def make_vectorized_env(num_envs=8):
     (num_envs, 4, 84, 84) and accepts batched actions of shape (num_envs,).
     """
     return gym.vector.AsyncVectorEnv(
-        [lambda: make_env() for _ in range(num_envs)]
+        [lambda: make_env() for _ in range(num_envs)],
+        autoreset_mode=gym.vector.AutoresetMode.SAME_STEP,
     )

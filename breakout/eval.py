@@ -3,11 +3,35 @@ import argparse
 import torch
 
 from breakout.env import make_env
+from models.actor_critic import ActorCritic
 from models.dqn import DQN
 
 
+def load_model(path, n_actions, device):
+    """Load a model, auto-detecting whether it's DQN or ActorCritic."""
+    state_dict = torch.load(path, map_location=device, weights_only=True)
+    if "actor.0.weight" in state_dict:
+        model = ActorCritic(n_actions).to(device)
+        model_type = "ppo"
+    else:
+        model = DQN(n_actions).to(device)
+        model_type = "dqn"
+    model.load_state_dict(state_dict)
+    model.eval()
+    return model, model_type
+
+
+def select_action(model, model_type, state_t):
+    """Select greedy action based on model type."""
+    if model_type == "dqn":
+        return model(state_t).argmax(dim=1).item()
+    else:
+        dist, _ = model(state_t)
+        return dist.probs.argmax(dim=1).item()
+
+
 def main():
-    parser = argparse.ArgumentParser(description="Evaluate a trained DQN on Breakout")
+    parser = argparse.ArgumentParser(description="Evaluate a trained model on Breakout")
     parser.add_argument(
         "--model", type=str, required=True, help="Path to a saved .pt model file"
     )
@@ -31,10 +55,8 @@ def main():
     env = make_env(render_mode=render_mode)
     n_actions = env.action_space.n
 
-    model = DQN(n_actions).to(device)
-    model.load_state_dict(torch.load(args.model, map_location=device, weights_only=True))
-    model.eval()
-    print(f"Loaded model from {args.model}")
+    model, model_type = load_model(args.model, n_actions, device)
+    print(f"Loaded {model_type} model from {args.model}")
     print(f"Device: {device}")
     print()
 
@@ -49,7 +71,7 @@ def main():
                 state_t = torch.tensor(
                     state, dtype=torch.uint8, device=device
                 ).unsqueeze(0)
-                action = model(state_t).argmax(dim=1).item()
+                action = select_action(model, model_type, state_t)
 
             state, reward, terminated, truncated, _ = env.step(action)
             episode_reward += reward

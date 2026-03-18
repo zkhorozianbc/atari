@@ -6,9 +6,9 @@ image = (
     modal.Image.debian_slim(python_version="3.11")
     .apt_install("libgl1-mesa-glx", "libglib2.0-0")  # OpenCV deps
     .uv_pip_install(
+        "torch>=2.0",
         "gymnasium[atari]>=1.2.3",
         "ale-py>=0.10.2",
-        "torch>=2.0",
         "numpy>=1.24",
         "opencv-python>=4.8",
     )
@@ -19,7 +19,7 @@ image = (
 vol = modal.Volume.from_name("atari-saved-models", create_if_missing=True)
 
 
-@app.function(image=image, gpu="T4", timeout=3600, volumes={"/results": vol})
+@app.function(image=image, gpu="T4", timeout=10800, volumes={"/results": vol})
 def train():
     import sys
 

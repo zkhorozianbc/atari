@@ -8,22 +8,49 @@ import torch.nn as nn
 import torch.optim as optim
 
 from breakout.env import make_vectorized_env
-from models.dqn import DQN, ReplayBuffer
+from models.dqn import DQN, PrioritizedReplayBuffer
 
-# --- Hyperparameters ---
+# --- Preset configs keyed by total steps ---
+PRESETS = {
+    1_000_000: {
+        "buffer_size": 100_000,
+        "epsilon_decay_steps": 100_000,
+        "save_freq": 100_000,
+        "target_update_freq": 1_000,
+    },
+    5_000_000: {
+        "buffer_size": 500_000,
+        "epsilon_decay_steps": 1_000_000,
+        "save_freq": 500_000,
+        "target_update_freq": 5_000,
+    },
+    10_000_000: {
+        "buffer_size": 1_000_000,
+        "epsilon_decay_steps": 2_000_000,
+        "save_freq": 1_000_000,
+        "target_update_freq": 10_000,
+    },
+}
+
+# --- Active config ---
+TOTAL_STEPS = 5_000_000
+_preset = PRESETS[TOTAL_STEPS]
+
 LEARNING_RATE = 1e-4
-BATCH_SIZE = 32
+BATCH_SIZE = 256 if torch.cuda.is_available() else 64
 GAMMA = 0.99
-BUFFER_SIZE = 100_000
-MIN_BUFFER_SIZE = 10_000  # Start training after this many transitions
+BUFFER_SIZE = _preset["buffer_size"]
+MIN_BUFFER_SIZE = 10_000
 EPSILON_START = 1.0
 EPSILON_END = 0.1
-EPSILON_DECAY_STEPS = 100_000
-TARGET_UPDATE_FREQ = 1_000  # Steps between target network updates
-TOTAL_STEPS = 1_000_000  # Total env transitions across all envs
-LOG_FREQ = 10  # Log every N episodes
-SAVE_FREQ = 100_000  # Save checkpoint every N steps
-NUM_ENVS = 8  # Parallel environments
+EPSILON_DECAY_STEPS = _preset["epsilon_decay_steps"]
+TARGET_UPDATE_FREQ = _preset["target_update_freq"]
+LOG_FREQ = 10
+SAVE_FREQ = _preset["save_freq"]
+NUM_ENVS = 8
+PER_ALPHA = 0.6
+PER_BETA_START = 0.4
+PER_BETA_END = 1.0
 
 
 def compute_epsilon(step):
@@ -42,14 +69,15 @@ def select_actions(obs, policy_net, epsilon, n_actions, device):
     return np.where(random_mask, random_actions, greedy_actions)
 
 
-def train_step(policy_net, target_net, replay_buffer, optimizer, device):
-    states, actions, rewards, next_states, dones = replay_buffer.sample(BATCH_SIZE)
+def train_step(policy_net, target_net, replay_buffer, optimizer, device, beta):
+    states, actions, rewards, next_states, dones, indices, weights = replay_buffer.sample(BATCH_SIZE, beta)
 
     states_t = torch.tensor(states, dtype=torch.uint8, device=device)
     actions_t = torch.tensor(actions, dtype=torch.long, device=device)
     rewards_t = torch.tensor(rewards, dtype=torch.float32, device=device)
     next_states_t = torch.tensor(next_states, dtype=torch.uint8, device=device)
     dones_t = torch.tensor(dones, dtype=torch.float32, device=device)
+    weights_t = torch.tensor(weights, dtype=torch.float32, device=device)
 
     q_values = policy_net(states_t).gather(1, actions_t.unsqueeze(1)).squeeze(1)
 
@@ -59,12 +87,15 @@ def train_step(policy_net, target_net, replay_buffer, optimizer, device):
         next_q_values = target_net(next_states_t).gather(1, best_actions.unsqueeze(1)).squeeze(1)
         targets = rewards_t + GAMMA * next_q_values * (1.0 - dones_t)
 
-    loss = nn.functional.huber_loss(q_values, targets)
+    td_errors = (q_values - targets).detach().cpu().numpy()
+    loss = (weights_t * nn.functional.huber_loss(q_values, targets, reduction='none')).mean()
 
     optimizer.zero_grad()
     loss.backward()
     nn.utils.clip_grad_norm_(policy_net.parameters(), max_norm=10.0)
     optimizer.step()
+
+    replay_buffer.update_priorities(indices, td_errors)
 
     return loss.item()
 
@@ -102,7 +133,7 @@ def run_training(save_dir, on_checkpoint=None):
     target_net.load_state_dict(policy_net.state_dict())
 
     optimizer = optim.Adam(policy_net.parameters(), lr=LEARNING_RATE)
-    replay_buffer = ReplayBuffer(BUFFER_SIZE)
+    replay_buffer = PrioritizedReplayBuffer(BUFFER_SIZE, alpha=PER_ALPHA)
 
     os.makedirs(save_dir, exist_ok=True)
 
@@ -124,9 +155,10 @@ def run_training(save_dir, on_checkpoint=None):
 
         next_obs, rewards, terminateds, truncateds, infos = env.step(actions)
         dones = np.logical_or(terminateds, truncateds)
+        clipped_rewards = np.clip(rewards, -1.0, 1.0)
 
         for i in range(NUM_ENVS):
-            replay_buffer.push(obs[i], actions[i], rewards[i], next_obs[i], dones[i])
+            replay_buffer.push(obs[i], actions[i], clipped_rewards[i], next_obs[i], dones[i])
             episode_rewards[i] += rewards[i]
 
             if dones[i]:
@@ -154,7 +186,8 @@ def run_training(save_dir, on_checkpoint=None):
 
         # Train once we have enough experience
         if len(replay_buffer) >= MIN_BUFFER_SIZE:
-            train_step(policy_net, target_net, replay_buffer, optimizer, device)
+            beta = PER_BETA_START + (PER_BETA_END - PER_BETA_START) * (global_step / TOTAL_STEPS)
+            train_step(policy_net, target_net, replay_buffer, optimizer, device, beta)
 
         # Update target network
         if global_step % TARGET_UPDATE_FREQ < NUM_ENVS:
